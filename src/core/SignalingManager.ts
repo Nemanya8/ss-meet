@@ -42,6 +42,14 @@ export interface SignalingConfig {
   peerId: string
   username?: string
   events: SignalingEvents
+  /** Presence expiry in seconds (default: 600 = 10 minutes). Used for cleanup. */
+  presenceExpiry?: number
+}
+
+/** Extended presence with tracking info */
+interface TrackedPresence extends PresenceValue {
+  /** When we last received/confirmed this presence */
+  lastSeenAt: number
 }
 
 /**
@@ -63,8 +71,8 @@ export class SignalingManager {
   // Our join timestamp (set when we publish presence)
   private joinTime: number = 0
 
-  // Known peers from presence (peerId -> PresenceValue)
-  private knownPeers: Map<string, PresenceValue> = new Map()
+  // Known peers from presence (peerId -> TrackedPresence)
+  private knownPeers: Map<string, TrackedPresence> = new Map()
 
   // Processed offers/answers (to avoid duplicate handling)
   private processedOffers: Set<string> = new Set()
@@ -73,12 +81,21 @@ export class SignalingManager {
   // Subscription cleanup function
   private unsubscribe: (() => void) | null = null
 
+  // Peer cleanup timer
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null
+  private readonly CLEANUP_INTERVAL = 30000 // 30 seconds
+  private readonly DEFAULT_PRESENCE_EXPIRY = 600 // 10 minutes in seconds
+
+  // Configured presence expiry
+  private presenceExpiry: number
+
   constructor(config: SignalingConfig) {
     this.store = config.store
     this.documentId = config.documentId
     this.peerId = config.peerId
     this.username = config.username
     this.events = config.events
+    this.presenceExpiry = config.presenceExpiry ?? this.DEFAULT_PRESENCE_EXPIRY
   }
 
   /**
@@ -129,30 +146,36 @@ export class SignalingManager {
 
     // Check if we already know this peer
     const existingPresence = this.knownPeers.get(peerInfo.peerId)
+    const now = Date.now()
 
     if (!existingPresence) {
       // New peer discovered via gossip
-      const presence: PresenceValue = {
+      const tracked: TrackedPresence = {
         type: 'presence',
         peerId: peerInfo.peerId,
         timestamp: peerInfo.joinTime,
-        username: peerInfo.username
+        username: peerInfo.username,
+        lastSeenAt: now
       }
-      this.knownPeers.set(peerInfo.peerId, presence)
+      this.knownPeers.set(peerInfo.peerId, tracked)
       this.events.onLog(`Discovered peer via gossip: ${peerInfo.username || peerInfo.peerId}`, 'success')
       return true
     } else if (peerInfo.joinTime !== existingPresence.timestamp) {
       // Peer reconnected (different join time)
-      const presence: PresenceValue = {
+      const tracked: TrackedPresence = {
         type: 'presence',
         peerId: peerInfo.peerId,
         timestamp: peerInfo.joinTime,
-        username: peerInfo.username
+        username: peerInfo.username,
+        lastSeenAt: now
       }
-      this.knownPeers.set(peerInfo.peerId, presence)
+      this.knownPeers.set(peerInfo.peerId, tracked)
       this.clearProcessedForPeer(peerInfo.peerId)
       this.events.onLog(`Peer reconnected (via gossip): ${peerInfo.username || peerInfo.peerId}`, 'info')
       return true
+    } else {
+      // Same presence, just update lastSeenAt
+      existingPresence.lastSeenAt = now
     }
 
     return false
@@ -183,6 +206,9 @@ export class SignalingManager {
     // Process any cached statements (replay from subscription)
     await this.processExistingStatements()
 
+    // Start periodic cleanup of expired peers
+    this.startCleanupTimer()
+
     this.events.onLog('Signaling manager started (subscribe mode)', 'success')
   }
 
@@ -194,6 +220,8 @@ export class SignalingManager {
       this.unsubscribe()
       this.unsubscribe = null
     }
+
+    this.stopCleanupTimer()
 
     this.knownPeers.clear()
     this.processedOffers.clear()
@@ -322,18 +350,24 @@ export class SignalingManager {
 
     // Check if this is a new peer or a reconnected peer
     const existingPresence = this.knownPeers.get(presence.peerId)
+    const now = Date.now()
 
     if (!existingPresence) {
       // New peer discovered
-      this.knownPeers.set(presence.peerId, presence)
+      const tracked: TrackedPresence = { ...presence, lastSeenAt: now }
+      this.knownPeers.set(presence.peerId, tracked)
       this.events.onLog(`Discovered peer: ${presence.username || presence.peerId}`, 'success')
       this.events.onPeerDiscovered(presence.peerId, presence.timestamp, presence.username)
     } else if (presence.timestamp !== existingPresence.timestamp) {
       // Peer reconnected (timestamp changed = new session)
-      this.knownPeers.set(presence.peerId, presence)
+      const tracked: TrackedPresence = { ...presence, lastSeenAt: now }
+      this.knownPeers.set(presence.peerId, tracked)
       this.clearProcessedForPeer(presence.peerId)
       this.events.onLog(`Peer reconnected: ${presence.username || presence.peerId}`, 'info')
       this.events.onPeerDiscovered(presence.peerId, presence.timestamp, presence.username)
+    } else {
+      // Same presence, just update lastSeenAt
+      existingPresence.lastSeenAt = now
     }
   }
 
@@ -421,6 +455,64 @@ export class SignalingManager {
     }
     for (const key of toRemove) {
       this.processedAnswers.delete(key)
+    }
+  }
+
+  /**
+   * Start the periodic cleanup timer for expired peers
+   */
+  private startCleanupTimer(): void {
+    this.stopCleanupTimer()
+    this.cleanupTimer = setInterval(() => {
+      this.cleanupExpiredPeers()
+    }, this.CLEANUP_INTERVAL)
+  }
+
+  /**
+   * Stop the cleanup timer
+   */
+  private stopCleanupTimer(): void {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer)
+      this.cleanupTimer = null
+    }
+  }
+
+  /**
+   * Remove peers that haven't been seen for longer than presence expiry.
+   * This prevents the knownPeers map from growing unbounded.
+   */
+  private cleanupExpiredPeers(): void {
+    const now = Date.now()
+    const expiryMs = this.presenceExpiry * 1000
+    const toRemove: Array<{ peerId: string; lastSeenAt: number }> = []
+
+    for (const [peerId, presence] of this.knownPeers) {
+      const timeSinceLastSeen = now - presence.lastSeenAt
+      if (timeSinceLastSeen > expiryMs) {
+        toRemove.push({ peerId, lastSeenAt: presence.lastSeenAt })
+      }
+    }
+
+    for (const { peerId, lastSeenAt } of toRemove) {
+      this.knownPeers.delete(peerId)
+      this.clearProcessedForPeer(peerId)
+      this.events.onLog(`Removed expired peer: ${peerId} (not seen for ${Math.round((now - lastSeenAt) / 1000)}s)`, 'info')
+    }
+
+    if (toRemove.length > 0) {
+      this.events.onLog(`Cleaned up ${toRemove.length} expired peer(s)`, 'info')
+    }
+  }
+
+  /**
+   * Manually remove a peer from known peers (e.g., when they explicitly leave)
+   */
+  removePeer(peerId: string): void {
+    if (this.knownPeers.has(peerId)) {
+      this.knownPeers.delete(peerId)
+      this.clearProcessedForPeer(peerId)
+      this.events.onLog(`Manually removed peer: ${peerId}`, 'info')
     }
   }
 }

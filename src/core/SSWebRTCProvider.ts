@@ -31,9 +31,11 @@ import {
   type LogType,
   type PeerSyncMessage,
   type ScreenShareMessage,
+  type StreamTypeMessage,
   type SSWebRTCConfig,
   isPeerSyncMessage,
-  isScreenShareMessage
+  isScreenShareMessage,
+  isStreamTypeMessage
 } from './types'
 
 export class SSWebRTCProvider {
@@ -68,6 +70,13 @@ export class SSWebRTCProvider {
   private screenShareStream: MediaStream | null = null
   private screenSharerPeerId: string | null = null
   private screenSharerUsername: string | undefined = undefined
+  // Screen share heartbeat (prevents stale state if stop message is lost)
+  private screenShareHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private screenShareLastHeartbeat: number = 0
+  private readonly DEFAULT_SCREEN_SHARE_HEARTBEAT_INTERVAL = 5000 // 5 seconds
+
+  // Stream type metadata for reliable identification (peerId -> cameraStreamId)
+  private peerCameraStreamIds: Map<string, string> = new Map()
 
   // Meeting optimizations (quality tiers, active speaker, etc.)
   private qualityManager: QualityTierManager | null = null
@@ -98,19 +107,25 @@ export class SSWebRTCProvider {
     })
 
     // Initialize peer manager
-    this.peerManager = new PeerManager(this.turnCredentials, {
-      onConnect: this.handlePeerConnect.bind(this),
-      onClose: this.handlePeerClose.bind(this),
-      onError: this.handlePeerError.bind(this),
-      onData: this.handlePeerData.bind(this),
-      onStream: this.handlePeerStream.bind(this),
-      onScreenShare: this.handleScreenShareStream.bind(this),
-      onOfferReady: this.handleOfferReady.bind(this),
-      onAnswerReady: this.handleAnswerReady.bind(this),
-      onRenegotiationOffer: this.handleRenegotiationOfferReady.bind(this),
-      onRenegotiationAnswer: this.handleRenegotiationAnswerReady.bind(this),
-      onLog
-    })
+    this.peerManager = new PeerManager(
+      this.turnCredentials,
+      {
+        onConnect: this.handlePeerConnect.bind(this),
+        onClose: this.handlePeerClose.bind(this),
+        onError: this.handlePeerError.bind(this),
+        onData: this.handlePeerData.bind(this),
+        onStream: this.handlePeerStream.bind(this),
+        onScreenShare: this.handleScreenShareStream.bind(this),
+        onOfferReady: this.handleOfferReady.bind(this),
+        onAnswerReady: this.handleAnswerReady.bind(this),
+        onRenegotiationOffer: this.handleRenegotiationOfferReady.bind(this),
+        onRenegotiationAnswer: this.handleRenegotiationAnswerReady.bind(this),
+        onLog
+      },
+      {
+        iceGatheringTimeout: config.iceGatheringTimeout
+      }
+    )
 
     // Initialize signaling manager
     this.signaling = new SignalingManager({
@@ -118,6 +133,7 @@ export class SSWebRTCProvider {
       documentId,
       peerId: this.peerId,
       username: config.username,
+      presenceExpiry: config.presenceExpiry,
       events: {
         onPeerDiscovered: this.handlePeerDiscovered.bind(this),
         onOfferReceived: this.handleOfferReceived.bind(this),
@@ -219,6 +235,9 @@ export class SSWebRTCProvider {
       // Broadcast screen share start message
       this.broadcastScreenShareState('start')
 
+      // Start heartbeat to prevent stale state if stop message is lost
+      this.startScreenShareHeartbeat()
+
       // Add tracks to all peers
       await this.peerManager.addScreenShareTracks(stream)
 
@@ -246,6 +265,9 @@ export class SSWebRTCProvider {
       return
     }
 
+    // Stop heartbeat timer
+    this.stopScreenShareHeartbeat()
+
     // Stop tracks
     if (this.screenShareStream) {
       this.screenShareStream.getTracks().forEach(track => track.stop())
@@ -263,6 +285,37 @@ export class SSWebRTCProvider {
 
     this.log('Screen sharing stopped', 'info')
     this.config.onScreenShareStateChange?.(null)
+  }
+
+  /**
+   * Start screen share heartbeat timer (called when we start sharing)
+   */
+  private startScreenShareHeartbeat(): void {
+    this.stopScreenShareHeartbeat() // Clear any existing timer
+
+    const interval = this.config.screenShareHeartbeatInterval ?? this.DEFAULT_SCREEN_SHARE_HEARTBEAT_INTERVAL
+    if (interval <= 0) {
+      this.log('Screen share heartbeat disabled', 'info')
+      return
+    }
+
+    this.screenShareHeartbeatTimer = setInterval(() => {
+      if (this.screenSharerPeerId === this.peerId) {
+        this.broadcastScreenShareState('heartbeat')
+      }
+    }, interval)
+
+    this.log(`Screen share heartbeat started (${interval}ms interval)`, 'info')
+  }
+
+  /**
+   * Stop screen share heartbeat timer
+   */
+  private stopScreenShareHeartbeat(): void {
+    if (this.screenShareHeartbeatTimer) {
+      clearInterval(this.screenShareHeartbeatTimer)
+      this.screenShareHeartbeatTimer = null
+    }
   }
 
   /**
@@ -418,6 +471,9 @@ export class SSWebRTCProvider {
     // Stop meeting optimizations
     this.disableOptimizations()
 
+    // Stop screen share heartbeat timer
+    this.stopScreenShareHeartbeat()
+
     // Stop screen share if active and broadcast stop message to peers
     if (this.screenSharerPeerId === this.peerId && this.screenShareStream) {
       // Broadcast stop message BEFORE closing connections so peers get notified
@@ -427,6 +483,7 @@ export class SSWebRTCProvider {
     }
     this.screenSharerPeerId = null
     this.screenSharerUsername = undefined
+    this.screenShareLastHeartbeat = 0
 
     // Stop peer sync timer
     this.stopPeerSyncTimer()
@@ -438,6 +495,7 @@ export class SSWebRTCProvider {
     this.retryTimers.clear()
     this.retryAttempts.clear()
     this.connectingPeers.clear()
+    this.peerCameraStreamIds.clear()
 
     // Stop signaling
     this.signaling.stop()
@@ -560,6 +618,11 @@ export class SSWebRTCProvider {
 
     this.config.onPeerConnect?.(peerId)
 
+    // Send our camera stream ID for reliable stream identification
+    if (this.localStream) {
+      this.sendStreamTypeMessage(peerId, this.localStream.id, 'camera')
+    }
+
     // If we're sharing screen, send it to the new peer
     if (this.screenSharerPeerId === this.peerId && this.screenShareStream) {
       this.log(`Adding screen share to late joiner ${peerId}`, 'info')
@@ -581,6 +644,45 @@ export class SSWebRTCProvider {
   }
 
   /**
+   * Send stream type message to a peer for reliable stream identification
+   */
+  private sendStreamTypeMessage(peerId: string, streamId: string, streamType: 'camera' | 'screen-share'): void {
+    const message: StreamTypeMessage = {
+      type: '__stream-type__',
+      streamId,
+      streamType,
+      peerId: this.peerId,
+      timestamp: Date.now()
+    }
+    const data = new TextEncoder().encode(JSON.stringify(message))
+    this.peerManager.send(peerId, data)
+    this.log(`Sent stream type (${streamType}) to ${peerId}`, 'info')
+  }
+
+  /**
+   * Handle stream type message from peer for reliable stream identification
+   */
+  private handleStreamTypeMessage(fromPeerId: string, message: StreamTypeMessage): void {
+    if (message.streamType === 'camera') {
+      this.peerCameraStreamIds.set(fromPeerId, message.streamId)
+      this.log(`Received camera stream ID from ${fromPeerId}: ${message.streamId}`, 'info')
+    }
+    // Note: screen-share type is already handled by screen share messages
+  }
+
+  /**
+   * Check if a stream from a peer is their camera stream (vs screen share)
+   */
+  isPeerCameraStream(peerId: string, streamId: string): boolean {
+    const knownCameraId = this.peerCameraStreamIds.get(peerId)
+    if (knownCameraId) {
+      return knownCameraId === streamId
+    }
+    // Fallback to PeerManager's initial stream tracking
+    return true // Assume camera if unknown (first stream received)
+  }
+
+  /**
    * Handle peer connection closed
    */
   private handlePeerClose(peerId: string): void {
@@ -589,6 +691,9 @@ export class SSWebRTCProvider {
     this.connectingPeers.delete(peerId)
     this.config.onPeerDisconnect?.(peerId)
 
+    // Clean up stream type metadata
+    this.peerCameraStreamIds.delete(peerId)
+
     // Unregister from quality manager
     this.qualityManager?.unregisterPeer(peerId)
 
@@ -596,6 +701,7 @@ export class SSWebRTCProvider {
     if (this.screenSharerPeerId === peerId) {
       this.screenSharerPeerId = null
       this.screenSharerUsername = undefined
+      this.screenShareLastHeartbeat = 0
       this.config.onScreenShareStateChange?.(null)
       this.log(`Screen sharer ${peerId} disconnected, clearing screen share state`, 'info')
     }
@@ -633,6 +739,12 @@ export class SSWebRTCProvider {
       if (isScreenShareMessage(parsed)) {
         // Internal message - handle screen share state
         this.handleScreenShareMessage(peerId, parsed)
+        return // Don't pass to user callback
+      }
+
+      if (isStreamTypeMessage(parsed)) {
+        // Internal message - handle stream type identification
+        this.handleStreamTypeMessage(peerId, parsed)
         return // Don't pass to user callback
       }
 
@@ -921,7 +1033,7 @@ export class SSWebRTCProvider {
   /**
    * Broadcast screen share state to all peers
    */
-  private broadcastScreenShareState(action: 'start' | 'stop'): void {
+  private broadcastScreenShareState(action: 'start' | 'stop' | 'heartbeat'): void {
     const message: ScreenShareMessage = {
       type: '__screen-share__',
       action,
@@ -954,6 +1066,7 @@ export class SSWebRTCProvider {
       // Someone started sharing
       this.screenSharerPeerId = message.peerId
       this.screenSharerUsername = message.username
+      this.screenShareLastHeartbeat = Date.now()
       this.config.onScreenShareStateChange?.(message.peerId, message.username)
 
       // Get the screen share stream from this peer and notify the UI
@@ -966,12 +1079,18 @@ export class SSWebRTCProvider {
       } else {
         this.log(`No screen share stream available from ${fromPeerId} yet`, 'warning')
       }
+    } else if (message.action === 'heartbeat') {
+      // Heartbeat from sharer - update last heartbeat time
+      if (this.screenSharerPeerId === message.peerId) {
+        this.screenShareLastHeartbeat = Date.now()
+      }
     } else {
       // Someone stopped sharing - always clear state regardless of who sent the stop
       // This ensures state is always cleared even if there's a mismatch
       this.log(`Clearing screen share state (was: ${this.screenSharerPeerId || 'none'})`, 'info')
       this.screenSharerPeerId = null
       this.screenSharerUsername = undefined
+      this.screenShareLastHeartbeat = 0
       this.config.onScreenShareStateChange?.(null)
       // Also clear the screen share stream
       this.config.onScreenShare?.(fromPeerId, null)
@@ -983,13 +1102,15 @@ export class SSWebRTCProvider {
    */
   clearScreenShareState(): void {
     this.log('Force clearing screen share state', 'info')
+    this.stopScreenShareHeartbeat()
     this.screenSharerPeerId = null
     this.screenSharerUsername = undefined
+    this.screenShareLastHeartbeat = 0
     this.config.onScreenShareStateChange?.(null)
   }
 
   /**
-   * Check if screen share state is stale (sharer no longer connected)
+   * Check if screen share state is stale (sharer no longer connected or heartbeat timeout)
    * If stale, automatically clears the state and returns true
    */
   checkAndClearStaleScreenShare(): boolean {
@@ -1002,8 +1123,24 @@ export class SSWebRTCProvider {
       this.log(`Detected stale screen share state (${this.screenSharerPeerId} not connected), clearing`, 'warning')
       this.screenSharerPeerId = null
       this.screenSharerUsername = undefined
+      this.screenShareLastHeartbeat = 0
       this.config.onScreenShareStateChange?.(null)
       return true
+    }
+
+    // Check heartbeat staleness (3x the heartbeat interval = stale)
+    const heartbeatInterval = this.config.screenShareHeartbeatInterval ?? this.DEFAULT_SCREEN_SHARE_HEARTBEAT_INTERVAL
+    if (heartbeatInterval > 0 && this.screenShareLastHeartbeat > 0) {
+      const timeSinceHeartbeat = Date.now() - this.screenShareLastHeartbeat
+      const staleThreshold = heartbeatInterval * 3
+      if (timeSinceHeartbeat > staleThreshold) {
+        this.log(`Detected stale screen share state (no heartbeat for ${Math.round(timeSinceHeartbeat / 1000)}s), clearing`, 'warning')
+        this.screenSharerPeerId = null
+        this.screenSharerUsername = undefined
+        this.screenShareLastHeartbeat = 0
+        this.config.onScreenShareStateChange?.(null)
+        return true
+      }
     }
 
     return false

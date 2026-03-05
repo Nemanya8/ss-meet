@@ -5,6 +5,22 @@
  * This means we wait for ICE gathering to complete before sending offers/answers.
  *
  * Supports both data channels and media streams for video conferencing.
+ *
+ * ## Connection Latency Trade-off (Non-Trickle ICE)
+ *
+ * This implementation uses non-trickle ICE, which means:
+ * - All ICE candidates are gathered BEFORE sending the SDP offer/answer
+ * - Connection establishment takes ~10-20 seconds (ICE gathering on both sides)
+ * - This is intentional for blockchain-based signaling (write-once model)
+ *
+ * The trade-off vs. trickle ICE:
+ * - Trickle ICE: Faster (~2-5s) but requires streaming candidate updates
+ * - Non-trickle ICE: Slower (~10-20s) but simpler signaling (single SDP exchange)
+ *
+ * For applications requiring faster connections, consider:
+ * 1. Using a traditional signaling server with trickle ICE
+ * 2. Pre-warming connections before they're needed
+ * 3. Increasing iceGatheringTimeout on restrictive networks
  */
 
 import { TurnCredentials } from './TurnCredentials'
@@ -33,6 +49,14 @@ export interface PeerEvents {
   onRenegotiationAnswer: (peerId: string, sdp: string) => void
   /** Logging callback */
   onLog: (message: string, type: LogType) => void
+}
+
+export interface PeerManagerConfig {
+  /**
+   * ICE gathering timeout in milliseconds (default: 10000).
+   * On restrictive networks, you may need to increase this to 15000-20000.
+   */
+  iceGatheringTimeout?: number
 }
 
 interface PeerConnection {
@@ -66,21 +90,30 @@ interface PeerConnection {
 export class PeerManager {
   private turnCredentials: TurnCredentials
   private events: PeerEvents
+  private config: PeerManagerConfig
 
   // Active peer connections
   private peers: Map<string, PeerConnection> = new Map()
 
-  // ICE gathering timeout (10 seconds - shorter to avoid stale connections)
-  private readonly ICE_GATHERING_TIMEOUT = 10000
+  // Default ICE gathering timeout (10 seconds)
+  private static readonly DEFAULT_ICE_GATHERING_TIMEOUT = 10000
 
   // Placeholder stream for pre-allocated screen share track
   private placeholderStream: MediaStream | null = null
   // Keep canvas reference to prevent garbage collection
   private placeholderCanvas: HTMLCanvasElement | null = null
 
-  constructor(turnCredentials: TurnCredentials, events: PeerEvents) {
+  constructor(turnCredentials: TurnCredentials, events: PeerEvents, config: PeerManagerConfig = {}) {
     this.turnCredentials = turnCredentials
     this.events = events
+    this.config = config
+  }
+
+  /**
+   * Get the configured ICE gathering timeout
+   */
+  private get iceGatheringTimeout(): number {
+    return this.config.iceGatheringTimeout ?? PeerManager.DEFAULT_ICE_GATHERING_TIMEOUT
   }
 
   /**
@@ -622,17 +655,18 @@ export class PeerManager {
         return
       }
 
-      // Quick timeout - proceed if we have at least some candidates
+      // Quick timeout (30% of full) - proceed if we have at least some candidates
+      const quickTimeoutMs = Math.round(this.iceGatheringTimeout * 0.3)
       quickTimeout = setTimeout(() => {
         if (candidateCount > 0) {
           doResolve('quick timeout with candidates')
         }
-      }, 3000)
+      }, quickTimeoutMs)
 
       // Full timeout - fallback
       fullTimeout = setTimeout(() => {
         doResolve('full timeout')
-      }, this.ICE_GATHERING_TIMEOUT)
+      }, this.iceGatheringTimeout)
 
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === 'complete') {

@@ -140,8 +140,8 @@ export function isPeerSyncMessage(data: unknown): data is PeerSyncMessage {
  */
 export interface ScreenShareMessage {
   type: '__screen-share__'
-  /** Action: start or stop sharing */
-  action: 'start' | 'stop'
+  /** Action: start, stop, or heartbeat (periodic confirmation while sharing) */
+  action: 'start' | 'stop' | 'heartbeat'
   /** Peer ID of the sharer */
   peerId: string
   /** Username of the sharer */
@@ -158,6 +158,33 @@ export function isScreenShareMessage(data: unknown): data is ScreenShareMessage 
     typeof data === 'object' &&
     data !== null &&
     (data as ScreenShareMessage).type === '__screen-share__'
+  )
+}
+
+/**
+ * Stream type metadata message - sent when adding streams to identify their purpose
+ * This provides reliable stream identification instead of relying on stream ID ordering
+ */
+export interface StreamTypeMessage {
+  type: '__stream-type__'
+  /** The stream ID this metadata refers to */
+  streamId: string
+  /** Purpose of the stream */
+  streamType: 'camera' | 'screen-share'
+  /** Peer ID of the stream owner */
+  peerId: string
+  /** Timestamp */
+  timestamp: number
+}
+
+/**
+ * Check if a data message is a stream type message
+ */
+export function isStreamTypeMessage(data: unknown): data is StreamTypeMessage {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    (data as StreamTypeMessage).type === '__stream-type__'
   )
 }
 
@@ -198,6 +225,18 @@ export interface SSWebRTCConfig {
   turnApiToken?: string
   /** Force TURN relay mode from first attempt (useful behind restrictive firewalls) */
   forceRelay?: boolean
+  /**
+   * ICE gathering timeout in milliseconds (default: 10000).
+   * On restrictive networks, you may need to increase this to 15000-20000.
+   * The quick timeout (30% of this value) proceeds early if candidates are found.
+   */
+  iceGatheringTimeout?: number
+  /**
+   * Screen share heartbeat interval in milliseconds (default: 5000).
+   * While sharing, heartbeats are sent to prevent stale state if stop message is lost.
+   * Set to 0 to disable heartbeats.
+   */
+  screenShareHeartbeatInterval?: number
   /**
    * Application topic for filtering statements.
    * This isolates your application's messages from other apps using the same Statement Store.
