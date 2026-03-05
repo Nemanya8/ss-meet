@@ -1,0 +1,55 @@
+{
+  "name": "ss-meet",
+  "version": "0.0.1",
+  "description": "WebRTC video conferencing library using Statement Store for decentralized signaling",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "clean": "rm -rf dist",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "webrtc",
+    "video-conferencing",
+    "statement-store",
+    "polkadot",
+    "substrate",
+    "decentralized",
+    "p2p"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@novasamatech/sdk-statement": "^0.5.0",
+    "@polkadot-api/polkadot-sdk-compat": "^2.4.1",
+    "@polkadot-api/substrate-client": "^0.5.0",
+    "@polkadot-api/utils": "^0.2.0",
+    "@polkadot-api/ws-provider": "^0.7.4",
+    "@polkadot-labs/hdkd": "^0.0.26",
+    "@polkadot-labs/hdkd-helpers": "^0.0.27",
+    "@scure/bip39": "^2.0.1"
+  },
+  "devDependencies": {
+    "@vitest/coverage-v8": "^3.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^3.0.0"
+  },
+  "peerDependencies": {}
+}
